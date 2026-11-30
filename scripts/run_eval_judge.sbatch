@@ -43,7 +43,7 @@ nvidia-smi --query-gpu=name,memory.total --format=csv,noheader || echo "!! no GP
 # ---- STAGE 1: merge adapters -> full models -------------------------------------------
 MLOG="$HOME/vea_merge.log"
 echo ">>> MERGE  START $(date -u)  -> $MLOG"
-srun --gpus=4 --cpus-per-task=64 bash -c "$PRELUDE && python -m vea.eval.merge '$CONFIG'" > "$MLOG" 2>&1
+srun bash -c "$PRELUDE && python -m vea.eval.merge '$CONFIG'" > "$MLOG" 2>&1   # inherit job GPUs/CPUs (works at 2 or 4 GPUs)
 MRC=$?
 echo ">>> MERGE  EXIT $MRC  $(date -u)"
 if [ $MRC -ne 0 ]; then
@@ -63,7 +63,7 @@ echo ">>> $NMERGED merged model(s) present — proceeding to eval"
 # ---- STAGE 2: generate rollouts (32B merged models at TP=4) ---------------------------
 ELOG="$HOME/vea_eval.log"
 echo ">>> EVAL   START $(date -u)  -> $ELOG"
-srun --gpus=4 --cpus-per-task=64 bash -c "$PRELUDE && python scripts/run.py run '$CONFIG' --stages eval" > "$ELOG" 2>&1
+srun bash -c "$PRELUDE && python scripts/run.py run '$CONFIG' --stages eval" > "$ELOG" 2>&1   # inherit job GPUs/CPUs
 ERC=$?
 echo ">>> EVAL   EXIT $ERC  $(date -u)"
 
@@ -76,7 +76,7 @@ CACHE="${HF_HUB_CACHE:-$HOME/.cache/huggingface/hub}"
 SLUG="models--$(echo "$JUDGE_MODEL" | sed 's#/#--#g')"
 if [ -n "$JUDGE_MODEL" ] && [ -d "$CACHE/$SLUG" ]; then
   echo ">>> JUDGE  START $(date -u)  model=$JUDGE_MODEL  -> $JLOG"
-  srun --gpus=4 --cpus-per-task=64 bash -c "$PRELUDE && python scripts/run.py run '$CONFIG' --stages judge" > "$JLOG" 2>&1
+  srun bash -c "$PRELUDE && python scripts/run.py run '$CONFIG' --stages judge" > "$JLOG" 2>&1   # inherit job GPUs/CPUs
   JRC=$?
   echo ">>> JUDGE  EXIT $JRC  $(date -u)"
 else
