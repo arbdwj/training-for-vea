@@ -52,19 +52,28 @@ def _ckpt_out_dir(output_dir, label: str) -> Path:
     return Path(output_dir).resolve() / "ckpt" / safe
 
 
-def _latest_adapter(ckpt_out_dir: Path) -> str | None:
-    """Return the dir holding the highest-step adapter_config.json under a rung's ckpt dir."""
+def _latest_adapter(ckpt_out_dir: Path, step: int | None = None) -> str | None:
+    """Return the dir holding the chosen adapter_config.json under a rung's ckpt dir.
+
+    step=None -> highest step available. step=N -> pin exactly step_N (used to evaluate every
+    rung at a common step, e.g. 75, for a comparable sweep). When several run-ids hold the same
+    step (repeated attempts), pick the most recently written one; same-seed reruns of an identical
+    recipe produce effectively identical adapters, so the newest is as good as any and deterministic.
+    """
     cands = glob.glob(str(ckpt_out_dir / "*" / "step_*" / "adapter_config.json"))
     if not cands:
         cands = glob.glob(str(ckpt_out_dir / "**" / "adapter_config.json"), recursive=True)
-    if not cands:
-        return None
 
     def stepnum(p):
         m = re.search(r"step_(\d+)", p)
         return int(m.group(1)) if m else -1
 
-    cands.sort(key=stepnum)
+    if step is not None:
+        cands = [p for p in cands if stepnum(p) == step]
+    if not cands:
+        return None
+    # order by (step, mtime) so the highest step wins, newest run breaking ties
+    cands.sort(key=lambda p: (stepnum(p), os.path.getmtime(p)))
     return str(Path(cands[-1]).parent)
 
 
@@ -135,8 +144,19 @@ def main():
     ap.add_argument("--only-k", type=int, default=None,
                     help="merge only this one rung (by k value)")
     ap.add_argument("--force", action="store_true", help="re-merge even if the merged dir exists")
+    ap.add_argument("--step", type=int, default=None,
+                    help="pin every rung to this checkpoint step (e.g. 75) instead of the latest; "
+                         "also settable via the VEA_MERGE_STEP env var (so the sbatch needs no edit)")
     ap.add_argument("--device", default="cuda:0")
     args = ap.parse_args()
+
+    # pinned step from --step or VEA_MERGE_STEP; pinning implies force so a stale latest-step merge
+    # (e.g. a prior step_100 merge of k3/k4/k5) is replaced, keeping ALL rungs at the same step.
+    _env_step = os.environ.get("VEA_MERGE_STEP")
+    step = args.step if args.step is not None else (int(_env_step) if _env_step else None)
+    force = args.force or step is not None
+    if step is not None:
+        print(f"[merge] pinning all rungs to step_{step} (force re-merge)", flush=True)
 
     cfg = cfgmod.load(args.config)
     ms = cfg.model
@@ -149,10 +169,10 @@ def main():
         if args.only_k is not None and rung.get("k") != args.only_k:
             continue
         out_dir = merged_model_dir(cfg.output_dir, label)
-        if _is_merged(out_dir) and not args.force:
+        if _is_merged(out_dir) and not force:
             print(f"[merge] skip (already merged): {label} -> {out_dir}", flush=True)
             continue
-        adapter = _latest_adapter(_ckpt_out_dir(cfg.output_dir, label))
+        adapter = _latest_adapter(_ckpt_out_dir(cfg.output_dir, label), step=step)
         if adapter is None:
             print(f"[merge] !! no adapter found for {label} under "
                   f"{_ckpt_out_dir(cfg.output_dir, label)} — did this rung train?", flush=True)
