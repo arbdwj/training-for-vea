@@ -110,15 +110,19 @@ def run_local(stage: EvalStage, model_path: str, model_label: str, prompts_path:
               max_model_len=gen.max_tokens + 2048, trust_remote_code=True,
               enforce_eager=bool(extra.get("enforce_eager", True)),
               gpu_memory_utilization=float(extra.get("gpu_memory_utilization", 0.90)))
-    all_prompts = load_prompts(prompts_path)
     for ds in stage.datasets:
+        # BUGFIX: each dataset loads its OWN prompt file. Previously a single shared
+        # prompts_path was loaded once and reused for every dataset, so the OOD domains
+        # (code/math/general/mix — no k-bucket) all collapsed to the first 100 rows of
+        # if.jsonl (the if_k1 prompts) instead of their own code.jsonl/math.jsonl/etc.
+        ds_prompts = load_prompts(ds.path or prompts_path)
         buckets = (ds.filter.get(ds.bucket_by) if ds.bucket_by and
                    isinstance(ds.filter.get(ds.bucket_by), list) else [None])
         if buckets == [None] and ds.bucket_by == "k":
             buckets = [1, 2, 3, 4, 5]
         for b in buckets:
             n = ds.n_per_bucket if b is not None else (ds.n or 100)
-            sel = select_bucket(all_prompts, ds.bucket_by, b, n)
+            sel = select_bucket(ds_prompts, ds.bucket_by, b, n)
             fname = cell_filename(model_label, ds.name if ds.bucket_by != "k" else "if", b)
             tid = f"gen:{model_label}:{ds.name}/{ds.bucket_by}{b}" if b is not None else f"gen:{model_label}:{ds.name}"
             if store is not None:
