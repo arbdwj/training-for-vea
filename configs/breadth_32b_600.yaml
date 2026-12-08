@@ -1,0 +1,88 @@
+# 32B LoRA-RL breadth sweep — LONG RUN (600 steps/rung), subset k=1,3,5.
+#
+# WHY: the 100-step run (breadth_32b_100, eval'd at step-75) landed all adapters at the
+# DPO baseline (~6% ID VEA), NOT the RLVR-saturated 21% that precise-IF reaches in the
+# full model — i.e. the RL never cleared the bar where the IF-VEA effect lives. More
+# steps is the first lever: run 6x longer (600 steps) on the endpoints + middle (k=1,3,5)
+# to see whether VEA climbs off the DPO floor at all. If it does, breadth becomes testable.
+#
+# NOTE (other suspected lever): the 2048-token trace cap. The 21% was measured at ~5.5k-token
+# traces; VEA on IF shows up in long reflective CoT. If 500 steps @ 2048 still floors near ~6%,
+# bump response_length -> 8192 (and max_tokens in eval) — that ~doubles step time though.
+#
+# WALLTIME: ~3.3h/100 steps -> ~18-20h for 600 steps PER RUNG. That is under the 24h cap for a
+# SINGLE rung, but 3 rungs sequentially (~50h) would be killed. So submit ONE JOB PER RUNG:
+#   scripts/train.sh configs/breadth_32b_600.yaml          # one job each for k=1,3,5
+# (scripts/train.sh parses filter.k below, or pass rungs explicitly.)
+name: breadth_32b_600
+backend: local
+output_dir: runs/breadth_32b_600
+
+model:                               # STAGE 1 — rungs k=1,3,5, 500 steps each, LoRA on 4 GPUs
+  source: train
+  framework: open_instruct
+  base: allenai/Olmo-3-32B-Think-DPO   # DPO = correct pre-RL checkpoint (base->SFT->DPO->RLVR)
+  finetune: lora                       # -> --use_peft --lora_r 16 --lora_alpha 32 --lora_dropout 0.05
+  dataset:
+    name: allenai/Dolci-RL-Zero-IF-7B
+    filter: {k: [1, 3, 5]}             # SUBSET: endpoints + middle -> 3 adapters
+    messages_key: messages
+    ground_truths_key: ground_truth
+    verifier: ifeval
+  params:
+    learning_rate: 1.0e-5
+    lr_scheduler_type: constant
+    num_samples_per_prompt_rollout: 8
+    num_unique_prompts_rollout: 16
+    response_length: 2048             # keep as-is for now; bump to 8192 if VEA still floors (see header)
+    max_prompt_token_length: 2048
+    temperature: 1.0
+    beta: 0.0
+    loss_fn: dapo
+    max_steps: 600                     # 6x the previous 100-step run (step-75 was far too early)
+    save_steps: 100                    # saves 100/200/300/400/500 -> VEA-vs-step trajectory for free,
+                                       #  and a usable checkpoint survives even if a job hits the 24h cap.
+  cluster:                             # 4-GPU: 3 learners (replicated frozen base) + 1 vLLM engine
+    deepspeed_stage: 2                 # ZeRO-2: base REPLICATED per learner (64GB bf16 < 97GB). MUST stay 2.
+    deepspeed_offload_param: false
+    deepspeed_offload_optimizer: false
+    num_learners: 3
+    vllm_num_engines: 1
+    vllm_tensor_parallel_size: 1
+    gradient_checkpointing: true
+    attn: sdpa
+    vllm_enforce_eager: true
+    lora: {r: 16, alpha: 32, dropout: 0.05}
+  backend: {type: local, gpus: 4}
+
+eval:                                  # STAGE 2 — adapters (k=1,3,5), 32B at TP=4, on 5 domains
+  datasets:
+    - name: if                         # in-distribution control + eval-time stacking curve
+      path: datasets/vshift/if.jsonl
+      bucket_by: k
+      filter: {k: [1, 2, 3, 4, 5]}     # eval-stacking axis is independent of which adapters we trained
+      n_per_bucket: 100
+    - {name: code,    path: datasets/vshift/code.jsonl,    n: 100}   # OOD transfer
+    - {name: general, path: datasets/vshift/general.jsonl, n: 100}   # OOD transfer
+    - {name: math,    path: datasets/vshift/math.jsonl,    n: 100}   # OOD transfer
+    - {name: mix,     path: datasets/vshift/mix.jsonl,     n: 100}   # OOD transfer
+  generation:
+    rollouts: 4
+    temperature: 1.0
+    top_p: 1.0
+    max_tokens: 2048                   # match response_length if you bump it above
+    seed: 42
+    template: olmo_think
+  backend: {type: local, gpus: 4, tensor_parallel: 4, enforce_eager: true, gpu_memory_utilization: 0.90}
+
+judge:                                 # STAGE 3 — PLACEHOLDER; judging is OFF-NODE (pull -> API judge on Mac).
+  judges:
+    - name: vea
+      kind: llm
+      model: nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-FP8   # unused on-node; off-node driver overrides
+      provider: vllm
+      opts: {tensor_parallel: 4, max_model_len: 12000}
+      prompt: prompts/vea_judge_scored
+      parse: score_quote
+  aggregate: per_rollout
+  group_by: [model, domain, k]

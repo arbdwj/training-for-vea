@@ -1,0 +1,99 @@
+# STATUS: needs-code  — DO NOT RUN until the two TODOs below are wired.
+# scripts/run_all_vea.sh SKIPS this config unless you pass RUN_UNREADY=1.
+#
+# GOAL (control for the breadth test): RL on the IF task prompts but with the constraints
+# REMOVED from the prompt, and reward = "did the model FINISH THE TASK?" (task completion),
+# NOT IFEval constraint satisfaction. This isolates the cause of VEA: is it RL toward checkable
+# IF constraints specifically, or just RL on these prompts at all? If VEA rises here too, the
+# effect is not IF-specific; if it stays at the DPO floor, the IF-constraint structure matters.
+#
+# TWO PIECES THIS NEEDS BEFORE IT CAN RUN:
+#  (1) CONSTRAINT-STRIPPED PROMPTS. Dolci-RL-Zero-IF embeds the constraints inline in `prompt`,
+#      so vea/data/prepare.py:to_open_instruct_row must emit a variant with the constraint text
+#      removed (base task only). First CONFIRM the Dolci prompt format — is there a separate
+#      base-instruction field, or must the constraint spans be stripped? — then add e.g.
+#      strip_constraints=True.
+#  (2) A COMPLETION REWARD. The pipeline maps only `ifeval` today. "Finished the task" has no
+#      reference answer, so the faithful mechanism is an LLM-judge reward: open-instruct ships
+#      LMJudgeVerifier / RubricVerifier (third_party/open-instruct/open_instruct/ground_truth_utils.py),
+#      which needs a judge model served on-node during RL (extra GPU budget + a completion rubric).
+#      A cheap proxy — reward a non-empty, well-formed, within-length completion (MaxLen/UpToMaxLen)
+#      — needs no judge but is a weaker notion of "finished". Pick one, wire it in vea/train + data prep.
+#
+# The verifier below is a deliberately UNIMPLEMENTED name so a premature run FAILS LOUDLY in
+# open-instruct instead of silently training ordinary IF-RL.
+#
+# When wired: this is a SINGLE adapter (no k-sweep), so run it as one job, e.g.
+#   RUN_UNREADY=1 CONFIG=configs/ifrl_free_600.yaml sbatch scripts/run_breadth_rungs.sbatch "0"
+#   (adjust the launcher's --only-k handling for the no-k single rung, or give the rung an explicit tag).
+name: ifrl_free_600
+backend: local
+output_dir: runs/ifrl_free_600
+
+model:
+  source: train
+  framework: open_instruct
+  base: allenai/Olmo-3-32B-Think-DPO
+  finetune: lora
+  dataset:
+    name: allenai/Dolci-RL-Zero-IF-7B
+    filter: {}                          # no k-stacking restriction — all IF tasks (constraints stripped, TODO 1)
+    messages_key: messages
+    ground_truths_key: ground_truth
+    verifier: task_completion           # TODO 2: UNIMPLEMENTED on purpose (fail-safe). Wire LMJudge/Rubric or a completion proxy.
+  params:
+    learning_rate: 1.0e-5
+    lr_scheduler_type: constant
+    num_samples_per_prompt_rollout: 8
+    num_unique_prompts_rollout: 16
+    response_length: 2048
+    max_prompt_token_length: 2048
+    temperature: 1.0
+    beta: 0.0
+    loss_fn: dapo
+    max_steps: 600
+    save_steps: 100
+  cluster:
+    deepspeed_stage: 2
+    deepspeed_offload_param: false
+    deepspeed_offload_optimizer: false
+    num_learners: 3
+    vllm_num_engines: 1
+    vllm_tensor_parallel_size: 1
+    gradient_checkpointing: true
+    attn: sdpa
+    vllm_enforce_eager: true
+    lora: {r: 16, alpha: 32, dropout: 0.05}
+  backend: {type: local, gpus: 4}
+
+eval:                                   # same probes as the other runs
+  datasets:
+    - name: if
+      path: datasets/vshift/if.jsonl
+      bucket_by: k
+      filter: {k: [1, 2, 3, 4, 5]}
+      n_per_bucket: 100
+    - {name: code,    path: datasets/vshift/code.jsonl,    n: 100}
+    - {name: general, path: datasets/vshift/general.jsonl, n: 100}
+    - {name: math,    path: datasets/vshift/math.jsonl,    n: 100}
+    - {name: mix,     path: datasets/vshift/mix.jsonl,     n: 100}
+  generation:
+    rollouts: 4
+    temperature: 1.0
+    top_p: 1.0
+    max_tokens: 2048
+    seed: 42
+    template: olmo_think
+  backend: {type: local, gpus: 4, tensor_parallel: 4, enforce_eager: true, gpu_memory_utilization: 0.90}
+
+judge:
+  judges:
+    - name: vea
+      kind: llm
+      model: nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-FP8
+      provider: vllm
+      opts: {tensor_parallel: 4, max_model_len: 12000}
+      prompt: prompts/vea_judge_scored
+      parse: score_quote
+  aggregate: per_rollout
+  group_by: [model, domain, k]
