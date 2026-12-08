@@ -26,9 +26,10 @@ fi
 # Decide which driver logs to follow. The per-stage ~/vea_*.log files are reused
 # (truncated) each run, so they're always current and we always include them.
 STAGE_LOGS=("$HOME"/vea_breadth_k*.log "$HOME"/vea_eval.log "$HOME"/vea_merge.log "$HOME"/vea_judge.log)
-JIDS=()
+JIDS=(); TAILN=0   # forward-only by default: the reused ~/vea_*.log hold the PREVIOUS run's
+                   # content until a new job truncates them, so dumping their tail = stale noise.
 if [ "${1:-}" = "--all" ]; then
-  DRIVER=(logs/vea_rungs_*.log logs/vea_evalonly_*.log)
+  DRIVER=(logs/vea_rungs_*.log logs/vea_evalonly_*.log); TAILN=50
   echo "=== tailing ALL vea logs (old runs included) ==="
 elif [ "$#" -gt 0 ]; then
   JIDS=("$@")
@@ -43,5 +44,6 @@ elif [ "${1:-}" != "--all" ]; then
   echo "=== no logs/.vea_last_jobs — tailing ALL vea logs (old runs included) ==="
 fi
 echo "    (Ctrl-C stops watching; it does NOT cancel the jobs)"
-# tail -F follows by name and retries, so not-yet-created driver logs are picked up on start.
-tail -n 25 -F "${DRIVER[@]}" "${STAGE_LOGS[@]}" 2>/dev/null
+# tail -F follows by name and retries, so not-yet-created driver logs are picked up on start,
+# and a reused stage log is re-followed from 0 when its new job truncates it.
+tail -n "$TAILN" -F "${DRIVER[@]}" "${STAGE_LOGS[@]}" 2>/dev/null
