@@ -20,6 +20,11 @@
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"; cd "$ROOT"
 command -v sbatch >/dev/null || { echo "sbatch not found — run this on the Isambard login node, not locally" >&2; exit 1; }
+mkdir -p logs
+
+# Record THIS launch's job ids so watch_vea.sh tails only these, not old runs' logs.
+JOBS_FILE="$ROOT/logs/.vea_last_jobs"; : > "$JOBS_FILE"
+export VEA_JOBS_FILE="$JOBS_FILE"   # train.sh appends its per-rung ids here
 
 WATCH=0; CONFIGS=()
 for a in "$@"; do
@@ -46,7 +51,7 @@ for cfg in "${CONFIGS[@]}"; do
     pretrained)
       echo "  eval-only (source: pretrained) -> run_eval_only.sbatch"
       if JID=$(sbatch --parsable scripts/run_eval_only.sbatch "$cfg"); then
-        echo "  -> job $JID   (log: logs/vea_evalonly_${JID}.log)"
+        echo "  -> job $JID   (log: logs/vea_evalonly_${JID}.log)"; echo "$JID" >> "$JOBS_FILE"
       else
         echo "  -> SUBMIT FAILED"
       fi ;;

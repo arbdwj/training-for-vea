@@ -40,8 +40,9 @@ model:                               # STAGE 1 — rungs k=1,3,5, 500 steps each
     beta: 0.0
     loss_fn: dapo
     max_steps: 600                     # 6x the previous 100-step run (step-75 was far too early)
-    save_steps: 100                    # saves 100/200/300/400/500 -> VEA-vs-step trajectory for free,
-                                       #  and a usable checkpoint survives even if a job hits the 24h cap.
+    save_steps: 50                     # save every 50 (50,100,...,600) -> VEA-vs-step trajectory for free,
+                                       #  AND a checkpoint survives an early crash. k=1 OOM'd ~step 55-75 in
+                                       #  the 100-step run, so a coarser cadence (e.g. 100) could bank nothing.
   cluster:                             # 4-GPU: 3 learners (replicated frozen base) + 1 vLLM engine
     deepspeed_stage: 2                 # ZeRO-2: base REPLICATED per learner (64GB bf16 < 97GB). MUST stay 2.
     deepspeed_offload_param: false

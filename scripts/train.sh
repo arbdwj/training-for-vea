@@ -42,6 +42,7 @@ for K in $RUNGS; do
   if JID=$(CONFIG="$CONFIG" sbatch --parsable --time="$TIME" --job-name="vea-k$K" \
            scripts/run_breadth_rungs.sbatch "$K"); then
     echo "  k=$K -> job $JID   (log: logs/vea_rungs_${JID}.log)"
+    [ -n "${VEA_JOBS_FILE:-}" ] && echo "$JID" >> "$VEA_JOBS_FILE"
   else
     echo "  k=$K -> SUBMIT FAILED (try a lower --time, e.g. TIME=20:00:00)"
   fi
