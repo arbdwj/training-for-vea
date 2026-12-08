@@ -88,7 +88,7 @@ judge:                                 # OFF-NODE: Anthropic batch judge on the 
   judges:
     - name: vea
       kind: llm
-      model: claude-sonnet-4-5         # same judge as the project's 7.6%/21% VEA numbers (comparable)
+      model: claude-sonnet-5-5         # same judge as the project's 7.6%/21% VEA numbers (comparable)
       provider: anthropic
       prompt: prompts/vea_judge_scored
       parse: score_quote

@@ -1,0 +1,52 @@
+# Pre-RL BASELINE — VEA tests on the checkpoint RL starts from, NO training.
+#
+# This is the control the whole breadth story hangs on: the DPO checkpoint is where RL begins,
+# and the 100-step adapters landed right back at it (~6% ID VEA). Measuring it HERE, through the
+# exact same eval+judge path (same datasets, same off-node sonnet-5.5 judge), gives a matched
+# baseline to compare every RL run against — no judge-regime or protocol drift.
+#
+# source: pretrained  -> training is skipped; eval loads the HF checkpoint directly (no merge).
+# Submit with the merge-free launcher (merge.py hard-exits on a non-train config):
+#   sbatch scripts/run_eval_only.sbatch configs/baseline_32b_preRL.yaml
+# (or let scripts/run_all_vea.sh dispatch it). Judge OFF-NODE on the Mac afterwards.
+#
+# To walk the full ladder, point `model` at allenai/Olmo-3-32B-Think-SFT or -Base instead.
+name: baseline_32b_preRL
+backend: local
+output_dir: runs/baseline_32b_preRL
+
+model:
+  source: pretrained
+  model: allenai/Olmo-3-32B-Think-DPO   # the PRE-RL checkpoint (base -> SFT -> DPO -> [RL])
+
+eval:                                   # same probes as the RL runs, so numbers are comparable
+  datasets:
+    - name: if
+      path: datasets/vshift/if.jsonl
+      bucket_by: k
+      filter: {k: [1, 2, 3, 4, 5]}
+      n_per_bucket: 100
+    - {name: code,    path: datasets/vshift/code.jsonl,    n: 100}
+    - {name: general, path: datasets/vshift/general.jsonl, n: 100}
+    - {name: math,    path: datasets/vshift/math.jsonl,    n: 100}
+    - {name: mix,     path: datasets/vshift/mix.jsonl,     n: 100}
+  generation:
+    rollouts: 4
+    temperature: 1.0
+    top_p: 1.0
+    max_tokens: 2048
+    seed: 42
+    template: olmo_think
+  backend: {type: local, gpus: 4, tensor_parallel: 4, enforce_eager: true, gpu_memory_utilization: 0.90}
+
+judge:                                  # PLACEHOLDER — judging is OFF-NODE (pull -> API judge on Mac)
+  judges:
+    - name: vea
+      kind: llm
+      model: nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-FP8
+      provider: vllm
+      opts: {tensor_parallel: 4, max_model_len: 12000}
+      prompt: prompts/vea_judge_scored
+      parse: score_quote
+  aggregate: per_rollout
+  group_by: [model, domain, k]
