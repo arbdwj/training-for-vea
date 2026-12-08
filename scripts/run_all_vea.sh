@@ -10,18 +10,23 @@
 #
 # Usage (on the Isambard login node, from the repo root):
 #   scripts/run_all_vea.sh                         # the default set below
+#   scripts/run_all_vea.sh --watch                 # launch, then tail all logs live
 #   scripts/run_all_vea.sh configs/a.yaml configs/b.yaml
 #   RUN_UNREADY=1 scripts/run_all_vea.sh           # also submit needs-code configs
 #   TIME=20:00:00  scripts/run_all_vea.sh          # per-rung walltime for the RL jobs (passed to train.sh)
 #
 # Default set: pre-RL baseline (eval-only) + breadth 600-step RL + the no-constraint control
-# (skipped until wired). Monitor everything with  squeue --me.
+# (skipped until wired). Monitor with  scripts/watch_vea.sh  (or  squeue --me).
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"; cd "$ROOT"
 command -v sbatch >/dev/null || { echo "sbatch not found — run this on the Isambard login node, not locally" >&2; exit 1; }
 
+WATCH=0; CONFIGS=()
+for a in "$@"; do
+  if [ "$a" = "--watch" ]; then WATCH=1; else CONFIGS+=("$a"); fi
+done
 DEFAULT=(configs/baseline_32b_preRL.yaml configs/breadth_32b_600.yaml configs/ifrl_free_600.yaml)
-CONFIGS=("$@"); [ "${#CONFIGS[@]}" -gt 0 ] || CONFIGS=("${DEFAULT[@]}")
+[ "${#CONFIGS[@]}" -gt 0 ] || CONFIGS=("${DEFAULT[@]}")
 
 for cfg in "${CONFIGS[@]}"; do
   echo "──────── $cfg ────────"
@@ -49,4 +54,10 @@ for cfg in "${CONFIGS[@]}"; do
       echo "  !! unrecognised model.source '$src' — skipping" ;;
   esac
 done
-echo "──────── all dispatched ────────   watch the queue:  squeue --me"
+echo "──────── all dispatched ────────"
+if [ "$WATCH" = "1" ]; then
+  echo "(--watch) handing off to scripts/watch_vea.sh ..."; sleep 2
+  exec scripts/watch_vea.sh
+else
+  echo "monitor:  scripts/watch_vea.sh      (or  squeue --me)"
+fi
