@@ -48,6 +48,7 @@ _CLUSTER_FLAG = {
     "deepspeed_stage": "--deepspeed_stage",
     "vllm_num_engines": "--vllm_num_engines",
     "vllm_tensor_parallel_size": "--vllm_tensor_parallel_size",
+    "vllm_gpu_memory_utilization": "--vllm_gpu_memory_utilization",
 }
 
 
@@ -91,9 +92,22 @@ def render(ms: ModelStage, *, data_path: str, output_dir: str, exp_name: str,
     p.pop("total_episodes", None)
     p.pop("max_steps", None)
 
-    # save_steps -> --save_freq
+    # save_steps -> --save_freq (writes MODEL-weight step_N dirs; those alone are NOT resumable).
+    save_freq = None
     if p.get("save_steps"):
-        argv += ["--save_freq", str(p.pop("save_steps"))]
+        save_freq = int(p.pop("save_steps"))
+        argv += ["--save_freq", str(save_freq)]
+
+    # Resumable DeepSpeed state (optimizer + data cursor) at a STABLE, non-timestamped per-rung path
+    # (output_dir/checkpoint_state). grpo_fast.py loads it iff that dir already exists, so a FRESH run
+    # starts clean and begins writing it, and a RERUN of a rung that died auto-resumes from the last
+    # saved step instead of restarting at 0. The --save_freq step_N dirs are model weights only and
+    # cannot restore optimizer/data position — this is the real resume anchor. checkpoint_state_freq
+    # MUST equal save_freq (grpo_utils warns otherwise). Opt out with params: {no_checkpoint_state: true}.
+    if save_freq and not p.get("no_checkpoint_state"):
+        argv += ["--checkpoint_state_dir", str(Path(output_dir) / "checkpoint_state"),
+                 "--checkpoint_state_freq", str(save_freq)]
+    p.pop("no_checkpoint_state", None)
 
     # pack_length default (response + prompt + slack) if not given
     if "pack_length" not in p:

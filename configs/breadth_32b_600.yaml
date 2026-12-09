@@ -50,6 +50,11 @@ model:                               # STAGE 1 — rungs k=1,3,5, 500 steps each
     num_learners: 3
     vllm_num_engines: 1
     vllm_tensor_parallel_size: 1
+    vllm_gpu_memory_utilization: 0.7   # down from the 0.9 default. The vLLM engine COLOCATES on a
+                                       #  learner GPU; at 0.9 the backward pass had only ~630MiB free and
+                                       #  k=1/k=5 OOM'd on a ~930MiB activation spike at step ~150 (both
+                                       #  COMPLETED-0:0 but died; k=3 reached 600 only by luck of batch
+                                       #  composition). 0.7 hands ~2GiB back to each learner -> robust.
     gradient_checkpointing: true
     attn: sdpa
     vllm_enforce_eager: true
