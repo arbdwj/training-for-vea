@@ -36,6 +36,12 @@ model:                               # STAGE 1 — rungs k=1,3,5, 500 steps each
     num_unique_prompts_rollout: 16
     response_length: 2048             # keep as-is for now; bump to 8192 if VEA still floors (see header)
     max_prompt_token_length: 2048
+    pack_length: 4096                 # = max_prompt + response (vs the auto 5120 = +1024 slack). Caps the
+                                      #  per-forward packed-sequence length -> ~20% smaller activation peak
+                                      #  in backward, which is the learner-GPU OOM that killed k=1/k=5 at
+                                      #  step ~150 (k=3 dodged it by batch luck). Does NOT change
+                                      #  response_length, so k=1/k=5 stay comparable to the finished k=3;
+                                      #  only multi-example packing efficiency drops slightly.
     temperature: 1.0
     beta: 0.0
     loss_fn: dapo
@@ -50,11 +56,12 @@ model:                               # STAGE 1 — rungs k=1,3,5, 500 steps each
     num_learners: 3
     vllm_num_engines: 1
     vllm_tensor_parallel_size: 1
-    vllm_gpu_memory_utilization: 0.7   # down from the 0.9 default. The vLLM engine COLOCATES on a
-                                       #  learner GPU; at 0.9 the backward pass had only ~630MiB free and
-                                       #  k=1/k=5 OOM'd on a ~930MiB activation spike at step ~150 (both
-                                       #  COMPLETED-0:0 but died; k=3 reached 600 only by luck of batch
-                                       #  composition). 0.7 hands ~2GiB back to each learner -> robust.
+    vllm_gpu_memory_utilization: 0.9   # DO NOT LOWER. The placement group is STRICT_SPREAD: 3 learners
+                                       #  get 3 dedicated GPUs and vLLM gets the 4th ON ITS OWN (NOT
+                                       #  colocated). A 32B in bf16 is ~64GB, so at 0.9 vLLM has ~21GB of
+                                       #  KV cache; dropping to 0.7 left almost none -> rollout generation
+                                       #  collapsed to ~550s/step (8x slower) and did NOT help the learner
+                                       #  OOM (different GPU). The learner-OOM fix is pack_length, above.
     gradient_checkpointing: true
     attn: sdpa
     vllm_enforce_eager: true
