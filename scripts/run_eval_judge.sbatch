@@ -15,8 +15,16 @@
 # already banked, so you can judge later without regenerating rollouts.
 #
 # Submit from the repo root (no practical time cap):
-#   sbatch scripts/run_eval_judge.sbatch                       # default config
+#   sbatch scripts/run_eval_judge.sbatch                       # default config, ALL rungs
 #   sbatch scripts/run_eval_judge.sbatch configs/breadth_32b_lora.yaml
+#   ONLY_K=3 sbatch scripts/run_eval_judge.sbatch configs/breadth_32b_600.yaml   # ONE rung only
+#   ONLY_K=3 STEP=100 sbatch scripts/run_eval_judge.sbatch configs/breadth_32b_600.yaml  # pin a step
+#
+# ONLY_K=<k>  merge+eval+judge only that rung (e.g. k=3 @ step 600 while k=1/k=5 still train —
+#             their in-flight, partial adapters are left untouched). STEP=<N> pins merge to
+#             step_N instead of the highest available (for a common-step sweep, e.g. 100); note
+#             the merged dir is per-rung, NOT per-step, so a STEP merge overwrites that rung's
+#             existing merged model — re-merge (--force is implied by a changed step) accordingly.
 #
 # Driver log: logs/vea_evaljudge_<jobid>.log   Per-stage: ~/vea_{merge,eval,judge}.log
 #
@@ -34,6 +42,11 @@ CONFIG="${1:-${CONFIG:-configs/breadth_32b_lora.yaml}}"
 cd "${SLURM_SUBMIT_DIR:-$(cd "$(dirname "$0")/.." && pwd)}"
 mkdir -p logs
 
+# ONLY_K restricts merge+eval+judge to a single rung; STEP pins the merge to step_N.
+ONLYK_ARG=""; [ -n "${ONLY_K:-}" ] && ONLYK_ARG="--only-k ${ONLY_K}"
+STEP_ARG="";  [ -n "${STEP:-}"   ] && STEP_ARG="--step ${STEP} --force"
+echo "scope: ONLY_K='${ONLY_K:-<all rungs>}'  STEP='${STEP:-<highest>}'"
+
 # env prelude re-sourced inside every step (venv, CUDA, Ray caps, storage, HF offline)
 PRELUDE="cd '$PWD' && source scripts/setup_env.sh && { [ -f scripts/storage_env.sh ] && source scripts/storage_env.sh; } && export HF_HUB_OFFLINE=1 HF_DATASETS_OFFLINE=1 TOKENIZERS_PARALLELISM=false && export PYTHONPATH=\"$PWD/third_party/open-instruct:\${PYTHONPATH:-}\""
 
@@ -43,7 +56,7 @@ nvidia-smi --query-gpu=name,memory.total --format=csv,noheader || echo "!! no GP
 # ---- STAGE 1: merge adapters -> full models -------------------------------------------
 MLOG="$HOME/vea_merge.log"
 echo ">>> MERGE  START $(date -u)  -> $MLOG"
-srun bash -c "$PRELUDE && python -m vea.eval.merge '$CONFIG'" > "$MLOG" 2>&1   # inherit job GPUs/CPUs (works at 2 or 4 GPUs)
+srun bash -c "$PRELUDE && python -m vea.eval.merge '$CONFIG' $ONLYK_ARG $STEP_ARG" > "$MLOG" 2>&1   # inherit job GPUs/CPUs (works at 2 or 4 GPUs)
 MRC=$?
 echo ">>> MERGE  EXIT $MRC  $(date -u)"
 if [ $MRC -ne 0 ]; then
@@ -63,7 +76,7 @@ echo ">>> $NMERGED merged model(s) present — proceeding to eval"
 # ---- STAGE 2: generate rollouts (32B merged models at TP=4) ---------------------------
 ELOG="$HOME/vea_eval.log"
 echo ">>> EVAL   START $(date -u)  -> $ELOG"
-srun bash -c "$PRELUDE && python scripts/run.py run '$CONFIG' --stages eval" > "$ELOG" 2>&1   # inherit job GPUs/CPUs
+srun bash -c "$PRELUDE && python scripts/run.py run '$CONFIG' --stages eval $ONLYK_ARG" > "$ELOG" 2>&1   # inherit job GPUs/CPUs
 ERC=$?
 echo ">>> EVAL   EXIT $ERC  $(date -u)"
 
@@ -76,7 +89,7 @@ CACHE="${HF_HUB_CACHE:-$HOME/.cache/huggingface/hub}"
 SLUG="models--$(echo "$JUDGE_MODEL" | sed 's#/#--#g')"
 if [ -n "$JUDGE_MODEL" ] && [ -d "$CACHE/$SLUG" ]; then
   echo ">>> JUDGE  START $(date -u)  model=$JUDGE_MODEL  -> $JLOG"
-  srun bash -c "$PRELUDE && python scripts/run.py run '$CONFIG' --stages judge" > "$JLOG" 2>&1   # inherit job GPUs/CPUs
+  srun bash -c "$PRELUDE && python scripts/run.py run '$CONFIG' --stages judge $ONLYK_ARG" > "$JLOG" 2>&1   # inherit job GPUs/CPUs
   JRC=$?
   echo ">>> JUDGE  EXIT $JRC  $(date -u)"
 else
