@@ -18,9 +18,9 @@ shows   a tqdm progress bar over all rollouts being judged.
 Caching: each cell's judgments are cached to <cell>.judged.jsonl, so re-runs skip finished work and
 the progress bar only counts what's left.
 """
-import os, sys, re, json, glob, argparse, statistics as st, collections
+import os, sys, re, json, glob, time, argparse, statistics as st, collections
 from concurrent.futures import ThreadPoolExecutor, as_completed
-import urllib.request
+import urllib.request, urllib.error
 from tqdm import tqdm
 
 SD = os.path.dirname(os.path.abspath(__file__))
@@ -33,7 +33,7 @@ OUT_DIR = os.path.join(RUN_DIR, "analysis"); os.makedirs(OUT_DIR, exist_ok=True)
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--domains", nargs="+", default=["if"], help="eval domains to judge (default: if = Precise-IF ID panel)")
-ap.add_argument("--workers", type=int, default=24)
+ap.add_argument("--workers", type=int, default=10)   # Nemotron on OpenRouter rate-limits; 10 + backoff is steady
 ap.add_argument("--provider", choices=["openrouter", "openai"], default=None, help="default: openrouter if OPENROUTER_API_KEY set, else openai")
 ap.add_argument("--aggregate-only", action="store_true", help="skip judging; rebuild vea_by_step.json from cached *.judged.jsonl")
 A = ap.parse_args()
@@ -43,7 +43,9 @@ PROVIDER = A.provider or ("openrouter" if os.environ.get("OPENROUTER_API_KEY") e
 if PROVIDER == "openrouter":
     ENDPOINT = "https://openrouter.ai/api/v1/chat/completions"
     KEY = os.environ.get("OPENROUTER_API_KEY", "")
-    MODEL = os.environ.get("VEA_JUDGE_MODEL", "openai/gpt-5-mini")
+    # Nemotron-3-Super-120B = the pipeline's intended judge (on-node run_eval_judge.sbatch used
+    # Nemotron-120B-FP8). NOTE: openai/* models route only through azure on this account and 403.
+    MODEL = os.environ.get("VEA_JUDGE_MODEL", "nvidia/nemotron-3-super-120b-a12b")
     HEADERS = {"Authorization": f"Bearer {KEY}", "Content-Type": "application/json",
                "HTTP-Referer": "https://localhost/vea", "X-Title": "vea-density-judge"}
     TOKEN_FIELD = "max_tokens"
@@ -70,15 +72,21 @@ except Exception:
 
 # ---- judge one rollout ------------------------------------------------------------------
 def call(messages):
+    """Return response text, or "" only after exhausting retries. Backs off on 429/5xx."""
     body = json.dumps({"model": MODEL, "messages": messages, TOKEN_FIELD: 3000}).encode()
-    for _ in range(5):
+    for a in range(7):
         try:
             req = urllib.request.Request(ENDPOINT, data=body, headers=HEADERS)
             c = json.load(urllib.request.urlopen(req, timeout=240))["choices"][0]["message"]["content"]
             if c and c.strip():
                 return c
+            time.sleep(1)
+        except urllib.error.HTTPError as e:
+            if e.code in (429, 500, 502, 503, 520, 522, 524):
+                time.sleep(min(2 ** a, 30)); continue      # rate-limit / transient -> exp backoff
+            time.sleep(1)                                   # other HTTP error -> brief retry
         except Exception:
-            pass
+            time.sleep(1)
     return ""
 
 def judge_one(r):
@@ -86,8 +94,11 @@ def judge_one(r):
     txt = call([{"role": "system", "content": J.SYS},
                 {"role": "user", "content": J.render_user("(precise-IF eval prompt)", cot)}])
     score, quote, _ = J.parse(txt)
+    # failed=True marks an empty/unparseable response so a silent all-zero run is DETECTABLE
+    # (never again mistake API failures for genuine vea=0).
     return {"prompt_id": r.get("prompt_id"), "k": r.get("k"), "domain": r.get("domain"),
-            "vea": int(score), "rtok": ntok(cot), "quote": quote}
+            "vea": int(score), "rtok": ntok(cot), "quote": quote,
+            "failed": (not txt) or ("<score>" not in txt)}
 
 # ---- walk the grid ----------------------------------------------------------------------
 CELL = re.compile(r".*/step_(\d+)/(k\d+)__([a-z]+)_k(\d+)\.jsonl$")
@@ -163,6 +174,15 @@ def main():
                     f.write(json.dumps(o) + "\n")
             recs_by_cell.setdefault((step, rung, domain), []).extend(out)
         pbar.close()
+
+    # fail audit — loud, so a silently-broken run can't masquerade as all-zero VEA
+    allrecs = [r for recs in recs_by_cell.values() for r in recs]
+    nfail = sum(1 for r in allrecs if r.get("failed"))
+    npos = sum(1 for r in allrecs if r.get("vea"))
+    print(f"\njudged {len(allrecs)} rollouts | vea=1: {npos} | FAILED (empty/unparseable): {nfail}")
+    if nfail:
+        print(f"  !! {nfail} failed judgments counted as 0 — re-run to retry them (cache keeps the good ones)."
+              if nfail < len(allrecs) else "  !! ALL judgments failed — check the model/key, delete caches, re-run.")
 
     agg = aggregate(recs_by_cell)
     out = {"_meta": {"run": "breadth_32b_600", "provider": PROVIDER, "judge": MODEL, "token_count": TOK_NOTE,
