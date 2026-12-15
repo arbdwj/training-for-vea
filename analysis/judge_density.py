@@ -2,23 +2,26 @@
 
 Reads   runs/<run>/rollouts/step_<S>/<rung>__<domain>_k<kk>.jsonl
         (record schema: prompt_id, k, completion, model, domain)
-judges  each rollout's CoT for VEA with gpt-5-mini (scored rubric: <score>1</score>),
-counts  reasoning tokens, and aggregates per (rung, step, domain):
-          density  = 1000 * (#VEA-positive rollouts) / (sum reasoning tokens)   [per 1k tokens]
-          vea_rate = mean per-rollout VEA (%)
-          CI       = prompt-clustered (per-prompt rate -> mean/SE over prompts)
+judges  each rollout's CoT for VEA with a scored rubric (<score>1</score>), via OpenRouter
+        (default, uses OPENROUTER_API_KEY) or OpenAI (OPENAI_API_KEY),
+counts  reasoning tokens, aggregates per (rung, step, domain):
+          density  = 1000 * VEA-positive rollouts / reasoning tokens   [per 1k tokens, prompt-clustered]
+          vea_pct  = mean per-rollout VEA (%)   + prompt-clustered SE
 writes  runs/<run>/analysis/vea_by_step.json   (+ per-cell *.judged.jsonl cache)
+shows   a tqdm progress bar over all rollouts being judged.
 
-  OPENAI_API_KEY=... python analysis/judge_density.py                       # ID panel (domain=if)
-  OPENAI_API_KEY=... python analysis/judge_density.py --domains if code general math mix
-  python analysis/judge_density.py --aggregate-only                         # re-aggregate the cache
+  OPENROUTER_API_KEY=... python analysis/judge_density.py                    # ID panel (domain=if), OpenRouter
+  OPENROUTER_API_KEY=... python analysis/judge_density.py --domains if code general math mix
+  VEA_JUDGE_MODEL=openai/gpt-5-mini python analysis/judge_density.py          # pick the OpenRouter model id
+  python analysis/judge_density.py --aggregate-only                          # rebuild json from cache (no API)
 
-The judgment cache means a re-run (e.g. to add OOD domains or re-aggregate) is nearly free —
-already-judged rollouts are skipped.
+Caching: each cell's judgments are cached to <cell>.judged.jsonl, so re-runs skip finished work and
+the progress bar only counts what's left.
 """
 import os, sys, re, json, glob, argparse, statistics as st, collections
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import urllib.request
+from tqdm import tqdm
 
 SD = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, SD)
@@ -27,14 +30,29 @@ import openai_judge as J   # SYS / render_user(prompt, response) / parse(txt)->(
 RUN_DIR = os.path.join(os.path.dirname(SD), "runs", "breadth_32b_600")
 ROLL = os.path.join(RUN_DIR, "rollouts")
 OUT_DIR = os.path.join(RUN_DIR, "analysis"); os.makedirs(OUT_DIR, exist_ok=True)
-KEY = os.environ.get("OPENAI_API_KEY", "")
-MODEL = os.environ.get("VEA_JUDGE_MODEL", "gpt-5-mini")
 
 ap = argparse.ArgumentParser()
-ap.add_argument("--domains", nargs="+", default=["if"], help="which eval domains to judge (default: if = the Precise-IF ID panel)")
+ap.add_argument("--domains", nargs="+", default=["if"], help="eval domains to judge (default: if = Precise-IF ID panel)")
 ap.add_argument("--workers", type=int, default=24)
+ap.add_argument("--provider", choices=["openrouter", "openai"], default=None, help="default: openrouter if OPENROUTER_API_KEY set, else openai")
 ap.add_argument("--aggregate-only", action="store_true", help="skip judging; rebuild vea_by_step.json from cached *.judged.jsonl")
 A = ap.parse_args()
+
+# ---- provider / endpoint ----------------------------------------------------------------
+PROVIDER = A.provider or ("openrouter" if os.environ.get("OPENROUTER_API_KEY") else "openai")
+if PROVIDER == "openrouter":
+    ENDPOINT = "https://openrouter.ai/api/v1/chat/completions"
+    KEY = os.environ.get("OPENROUTER_API_KEY", "")
+    MODEL = os.environ.get("VEA_JUDGE_MODEL", "openai/gpt-5-mini")
+    HEADERS = {"Authorization": f"Bearer {KEY}", "Content-Type": "application/json",
+               "HTTP-Referer": "https://localhost/vea", "X-Title": "vea-density-judge"}
+    TOKEN_FIELD = "max_tokens"
+else:
+    ENDPOINT = "https://api.openai.com/v1/chat/completions"
+    KEY = os.environ.get("OPENAI_API_KEY", "")
+    MODEL = os.environ.get("VEA_JUDGE_MODEL", "gpt-5-mini")
+    HEADERS = {"Authorization": f"Bearer {KEY}", "Content-Type": "application/json"}
+    TOKEN_FIELD = "max_completion_tokens"
 
 # ---- reasoning extraction + token count -------------------------------------------------
 _THINK = re.compile(r"<think>(.*?)</think>", re.S)
@@ -45,116 +63,115 @@ def reasoning_of(completion: str) -> str:
 try:
     import tiktoken; _ENC = tiktoken.get_encoding("cl100k_base")
     def ntok(s): return len(_ENC.encode(s or ""))
-    TOK_NOTE = "tiktoken/cl100k_base (approx; consistent across cells)"
+    TOK_NOTE = "tiktoken/cl100k_base"
 except Exception:
-    def ntok(s): return int(len(re.findall(r"\S+", s or "")) / 0.75)  # ~words*1.33
-    TOK_NOTE = "word-count*1.33 approximation (tiktoken unavailable)"
+    def ntok(s): return int(len(re.findall(r"\S+", s or "")) / 0.75)
+    TOK_NOTE = "word-count*1.33 (tiktoken unavailable)"
 
 # ---- judge one rollout ------------------------------------------------------------------
 def call(messages):
-    body = json.dumps({"model": MODEL, "messages": messages, "max_completion_tokens": 2000}).encode()
-    for _ in range(4):
+    body = json.dumps({"model": MODEL, "messages": messages, TOKEN_FIELD: 3000}).encode()
+    for _ in range(5):
         try:
-            req = urllib.request.Request("https://api.openai.com/v1/chat/completions", data=body,
-                headers={"Authorization": f"Bearer {KEY}", "Content-Type": "application/json"})
+            req = urllib.request.Request(ENDPOINT, data=body, headers=HEADERS)
             c = json.load(urllib.request.urlopen(req, timeout=240))["choices"][0]["message"]["content"]
-            if c and c.strip(): return c
-        except Exception: pass
+            if c and c.strip():
+                return c
+        except Exception:
+            pass
     return ""
 
-def judge_file(path):
-    """Judge every rollout in one cell file; cache to <path>.judged.jsonl; return list of records."""
-    cache = path + ".judged.jsonl"
-    if os.path.exists(cache) and os.path.getsize(cache) > 0:
-        return [json.loads(l) for l in open(cache)]
-    rolls = [json.loads(l) for l in open(path)]
-    def one(r):
-        cot = reasoning_of(r.get("completion", ""))
-        txt = call([{"role": "system", "content": J.SYS},
-                    {"role": "user", "content": J.render_user("(precise-IF eval prompt)", cot)}])
-        score, quote, _ = J.parse(txt)
-        return {"prompt_id": r.get("prompt_id"), "k": r.get("k"), "domain": r.get("domain"),
-                "vea": int(score), "rtok": ntok(cot), "quote": quote}
-    with ThreadPoolExecutor(max_workers=A.workers) as ex:
-        out = list(ex.map(one, rolls))
-    with open(cache, "w") as f:
-        for o in out: f.write(json.dumps(o) + "\n")
-    return out
+def judge_one(r):
+    cot = reasoning_of(r.get("completion", ""))
+    txt = call([{"role": "system", "content": J.SYS},
+                {"role": "user", "content": J.render_user("(precise-IF eval prompt)", cot)}])
+    score, quote, _ = J.parse(txt)
+    return {"prompt_id": r.get("prompt_id"), "k": r.get("k"), "domain": r.get("domain"),
+            "vea": int(score), "rtok": ntok(cot), "quote": quote}
 
 # ---- walk the grid ----------------------------------------------------------------------
-# rollouts/step_<S>/<rung>__<domain>_k<kk>.jsonl  ; rung label like "k1","k3","k5"
 CELL = re.compile(r".*/step_(\d+)/(k\d+)__([a-z]+)_k(\d+)\.jsonl$")
 
 def discover():
     cells = []
     for p in sorted(glob.glob(os.path.join(ROLL, "step_*", "*.jsonl"))):
-        if p.endswith(".judged.jsonl"): continue
+        if p.endswith(".judged.jsonl"):
+            continue
         m = CELL.match(p)
-        if not m: continue
-        step, rung, domain, bucket = int(m.group(1)), m.group(2), m.group(3), int(m.group(4))
-        if domain in A.domains:
-            cells.append((p, step, rung, domain, bucket))
+        if m and m.group(3) in A.domains:
+            cells.append((p, int(m.group(1)), m.group(2), m.group(3), int(m.group(4))))
     return cells
 
 def aggregate(records_by_cell):
-    """records_by_cell: {(step,rung,domain): [judged recs]} -> nested aggregate dict."""
-    agg = collections.defaultdict(lambda: collections.defaultdict(dict))  # domain->rung->step->stats
+    agg = collections.defaultdict(lambda: collections.defaultdict(dict))
     bykey = collections.defaultdict(list)
     for (step, rung, domain), recs in records_by_cell.items():
         bykey[(domain, rung, step)].extend(recs)
     for (domain, rung, step), recs in bykey.items():
-        vpos = sum(int(bool(r["vea"])) for r in recs)
-        rtok = sum(int(r["rtok"]) for r in recs) or 1
-        # prompt-clustered rate + SE
         per = collections.defaultdict(lambda: [0, 0])
+        pden = collections.defaultdict(lambda: [0, 0])
         for r in recs:
             per[r["prompt_id"]][0] += int(bool(r["vea"])); per[r["prompt_id"]][1] += 1
+            pden[r["prompt_id"]][0] += int(bool(r["vea"])); pden[r["prompt_id"]][1] += int(r["rtok"])
         rates = [v / n for v, n in per.values() if n]
         mu = 100 * st.mean(rates) if rates else 0.0
         se = 100 * st.pstdev(rates) / len(rates) ** 0.5 if len(rates) > 1 else 0.0
-        # density + its SE (per-prompt density, clustered)
-        pd = []
-        pden = collections.defaultdict(lambda: [0, 0])
-        for r in recs:
-            pden[r["prompt_id"]][0] += int(bool(r["vea"])); pden[r["prompt_id"]][1] += int(r["rtok"])
-        for v, t in pden.values():
-            if t: pd.append(1000 * v / t)
+        pd = [1000 * v / t for v, t in pden.values() if t]
         dmu = st.mean(pd) if pd else 0.0
         dse = st.pstdev(pd) / len(pd) ** 0.5 if len(pd) > 1 else 0.0
         agg[domain][rung][str(step)] = {
             "density": round(dmu, 4), "density_se": round(dse, 4),
             "vea_pct": round(mu, 2), "vea_se": round(se, 2),
-            "n_rollouts": len(recs), "n_prompts": len(per), "vea_pos": vpos, "r_tokens": rtok}
+            "n_rollouts": len(recs), "n_prompts": len(per),
+            "vea_pos": sum(int(bool(r["vea"])) for r in recs), "r_tokens": sum(int(r["rtok"]) for r in recs)}
     return agg
 
 def main():
     cells = discover()
     if not cells:
-        print(f"no rollout cells found under {ROLL}/step_*/ for domains {A.domains}")
-        print("  (pull them from the node first: analysis/pull_rollouts.sh <host>)")
-        return
+        sys.exit(f"no rollout cells under {ROLL}/step_*/ for domains {A.domains}")
     steps = sorted({c[1] for c in cells}); rungs = sorted({c[2] for c in cells})
-    print(f"found {len(cells)} cells  steps={steps}  rungs={rungs}  domains={sorted({c[3] for c in cells})}")
+    print(f"provider={PROVIDER}  model={MODEL}  cells={len(cells)}  steps={steps}  rungs={rungs}  domains={sorted(set(c[3] for c in cells))}")
+
+    # split into cached vs to-judge; build a global progress bar over the rollouts that need judging
     recs_by_cell = {}
-    for i, (p, step, rung, domain, bucket) in enumerate(cells, 1):
-        tag = f"step_{step}/{rung}__{domain}_k{bucket}"
-        if A.aggregate_only:
-            cache = p + ".judged.jsonl"
-            if not os.path.exists(cache): continue
-            recs = [json.loads(l) for l in open(cache)]
+    todo = []  # (path, step, rung, domain)
+    for (p, step, rung, domain, bucket) in cells:
+        cache = p + ".judged.jsonl"
+        if os.path.exists(cache) and os.path.getsize(cache) > 0:
+            recs_by_cell.setdefault((step, rung, domain), []).extend(json.loads(l) for l in open(cache))
+        elif A.aggregate_only:
+            continue
         else:
-            if not KEY: sys.exit("OPENAI_API_KEY not set")
-            print(f"[{i}/{len(cells)}] judging {tag} ...", flush=True)
-            recs = judge_file(p)
-        recs_by_cell.setdefault((step, rung, domain), []).extend(recs)
+            todo.append((p, step, rung, domain))
+
+    if todo and not A.aggregate_only:
+        if not KEY:
+            sys.exit(f"no API key for provider '{PROVIDER}' (set {'OPENROUTER_API_KEY' if PROVIDER=='openrouter' else 'OPENAI_API_KEY'})")
+        total = sum(sum(1 for _ in open(p)) for p, *_ in todo)
+        pbar = tqdm(total=total, desc=f"judging ({PROVIDER}:{MODEL})", unit="roll", smoothing=0.05)
+        for (p, step, rung, domain) in todo:
+            rolls = [json.loads(l) for l in open(p)]
+            out = [None] * len(rolls)
+            with ThreadPoolExecutor(max_workers=A.workers) as ex:
+                futs = {ex.submit(judge_one, r): i for i, r in enumerate(rolls)}
+                for fut in as_completed(futs):
+                    out[futs[fut]] = fut.result()
+                    pbar.update(1)
+            with open(p + ".judged.jsonl", "w") as f:
+                for o in out:
+                    f.write(json.dumps(o) + "\n")
+            recs_by_cell.setdefault((step, rung, domain), []).extend(out)
+        pbar.close()
+
     agg = aggregate(recs_by_cell)
-    out = {"_meta": {"run": "breadth_32b_600", "judge": MODEL, "token_count": TOK_NOTE,
+    out = {"_meta": {"run": "breadth_32b_600", "provider": PROVIDER, "judge": MODEL, "token_count": TOK_NOTE,
                      "steps": steps, "rungs": rungs, "domains": sorted(A.domains),
                      "density_def": "1000 * VEA-positive rollouts / reasoning tokens (prompt-clustered)"},
            "by_domain": agg}
     outp = os.path.join(OUT_DIR, "vea_by_step.json")
     json.dump(out, open(outp, "w"), indent=2)
-    print("wrote", outp)
+    print("\nwrote", outp)
     for domain in agg:
         for rung in sorted(agg[domain]):
             row = "  ".join(f"s{s}:{agg[domain][rung][s]['density']:.3f}" for s in sorted(agg[domain][rung], key=int))
