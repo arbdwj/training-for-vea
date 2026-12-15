@@ -38,6 +38,9 @@
 #SBATCH --output=logs/vea_evaljudge_%j.log
 
 set -uo pipefail
+# No core dumps: a crashing 32B process dumps a multi-GB memory image into the submit dir
+# ($HOME), which filled the home quota after the k3/k5 eval crashes. Disable it (inherited by srun).
+ulimit -c 0 2>/dev/null || true
 CONFIG="${1:-${CONFIG:-configs/breadth_32b_lora.yaml}}"
 cd "${SLURM_SUBMIT_DIR:-$(cd "$(dirname "$0")/.." && pwd)}"
 mkdir -p logs
