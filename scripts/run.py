@@ -12,6 +12,7 @@ otherwise   execute the selected stages for real (judge is API-only; eval/model
 from __future__ import annotations
 
 import argparse
+import os
 import random
 import sys
 import threading
@@ -129,6 +130,14 @@ def cmd_execute(cfg, tasks, stages, backend_override, limit=None):
         print(f"[eval] {len(cells)} generation cell(s) on backend '{be}'")
         if be == "local":
             rollouts_dir = _P(cfg.output_dir) / "rollouts"
+            # When a checkpoint step is pinned (VEA_MERGE_STEP, set by run_eval_judge.sbatch's
+            # STEP=), namespace rollouts under rollouts/step_<N>/ so a training-step sweep that
+            # re-merges the same rung at different steps doesn't overwrite earlier cells (the
+            # merged model is per-rung/transient; only these outputs must be kept per step).
+            _estep = os.environ.get("VEA_MERGE_STEP")
+            if _estep:
+                rollouts_dir = rollouts_dir / f"step_{_estep}"
+                print(f"[eval] step pinned -> rollouts under {rollouts_dir}")
             prompts_path = _resolve_eval_prompts(cfg, _P(cfg.output_dir))
             model_map = {r.label: r.ref for r in refs} or {labels[0]: (cfg.model.model if cfg.model else labels[0])}
             tp = cfg.eval.backend.extra.get("tensor_parallel", cfg.eval.backend.gpus or 1)

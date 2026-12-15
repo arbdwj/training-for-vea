@@ -45,6 +45,9 @@ mkdir -p logs
 # ONLY_K restricts merge+eval+judge to a single rung; STEP pins the merge to step_N.
 ONLYK_ARG=""; [ -n "${ONLY_K:-}" ] && ONLYK_ARG="--only-k ${ONLY_K}"
 STEP_ARG="";  [ -n "${STEP:-}"   ] && STEP_ARG="--step ${STEP} --force"
+# Export the pinned step so BOTH stages see it: merge reads it as a fallback, and eval uses
+# it to namespace rollouts under rollouts/step_<N>/ (so a step sweep doesn't overwrite cells).
+export VEA_MERGE_STEP="${STEP:-}"
 echo "scope: ONLY_K='${ONLY_K:-<all rungs>}'  STEP='${STEP:-<highest>}'"
 
 # env prelude re-sourced inside every step (venv, CUDA, Ray caps, storage, HF offline)

@@ -86,7 +86,7 @@ render() {  # one progress frame; returns 0 while work remains, 1 when all termi
     esac
   done < <(states_of)
   local finished=$(( done + fail )) rollouts
-  rollouts=$(ls runs/*/rollouts/*.jsonl 2>/dev/null | wc -l | tr -d ' ')
+  rollouts=$(find "runs/${RUN_NAME}/rollouts" -name '*.jsonl' 2>/dev/null | wc -l | tr -d ' ')
   printf '\r\033[K%s  %d/%d cells  (run %d, pend %d, fail %d)  rollout files: %s' \
     "$(bar "$finished" "$total")" "$finished" "$total" "$run" "$pend" "$fail" "$rollouts"
   [ "$finished" -ge "$total" ] && return 1 || return 0
