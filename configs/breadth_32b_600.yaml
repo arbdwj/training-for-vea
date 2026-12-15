@@ -86,7 +86,7 @@ eval:                                  # STAGE 2 — adapters (k=1,3,5), 32B at 
     max_tokens: 2048                   # match response_length if you bump it above
     seed: 42
     template: olmo_think
-  backend: {type: local, gpus: 4, tensor_parallel: 4, enforce_eager: true, gpu_memory_utilization: 0.90}
+  backend: {type: local, gpus: 2, tensor_parallel: 2, enforce_eager: true, gpu_memory_utilization: 0.90}  # eval-only: 32B fits on 2 GH200s (TP=2); backfills onto partially-free nodes. (Judge is off-node; the 120B judge, if ever run on-node, needs its own 4-GPU submission.)
 
 judge:                                 # STAGE 3 — PLACEHOLDER; judging is OFF-NODE (pull -> API judge on Mac).
   judges:

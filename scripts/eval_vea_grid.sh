@@ -32,6 +32,10 @@ SBATCH_SCRIPT="scripts/run_eval_judge.sbatch"
 # lets the backfill scheduler slot cells into gaps before reservations -> they start
 # much sooner. Override with TIME_LIMIT=HH:MM:SS if a cell ever needs longer.
 TIME_LIMIT="${TIME_LIMIT:-02:00:00}"
+# GPUs per cell. Eval-only needs only enough to hold the 32B (fits on 1, comfy on 2);
+# a smaller request backfills onto partially-free (mix) nodes instead of waiting for a
+# whole free node. MUST match eval.backend.tensor_parallel in $CONFIG (default: 2).
+GPUS="${GPUS:-2}"
 POLL="${POLL:-60}"                 # seconds between progress refreshes
 WATCH=1
 CMD="${1:-submit}"; shift || true
@@ -101,7 +105,7 @@ case "$CMD" in
     : > "$LEDGER"
     n=0
     for K in $KS; do for S in $STEPS; do
-      out=$(ONLY_K="$K" STEP="$S" sbatch --time="$TIME_LIMIT" "$SBATCH_SCRIPT" "$CONFIG" 2>&1)
+      out=$(ONLY_K="$K" STEP="$S" sbatch --time="$TIME_LIMIT" --gpus="$GPUS" "$SBATCH_SCRIPT" "$CONFIG" 2>&1)
       jid=$(echo "$out" | grep -oE '[0-9]+' | tail -1)
       if [ -n "$jid" ]; then echo "$jid k=$K step=$S" >> "$LEDGER"; n=$((n+1));
         printf '  submitted  k=%s step=%-4s  job %s\n' "$K" "$S" "$jid"
