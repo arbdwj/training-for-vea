@@ -32,8 +32,18 @@ from vea import config as cfgmod  # noqa: E402
 
 
 def merged_model_dir(output_dir, label: str) -> Path:
-    """Canonical location of the merged full model for a rung label (e.g. 'k=1' → .../merged/k1)."""
+    """Canonical location of the merged full model for a rung label (e.g. 'k=1' → .../merged/k1).
+
+    When a checkpoint step is pinned (VEA_MERGE_STEP, set per-cell by run_eval_judge.sbatch),
+    the dir is per-(rung,step): merged/k1_s100. This is REQUIRED for a step sweep run with
+    concurrent cells — otherwise every step-cell of the same rung merges into the same per-rung
+    dir at once, racing and corrupting the model the eval then loads. Both the writer (merge)
+    and the reader (model.resolve_refs) resolve through here, so they stay consistent.
+    """
     safe = label.replace("=", "").replace(":", "_")
+    step = os.environ.get("VEA_MERGE_STEP")
+    if step:
+        safe = f"{safe}_s{step}"
     return Path(output_dir).resolve() / "merged" / safe
 
 

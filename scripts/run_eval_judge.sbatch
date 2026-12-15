@@ -56,35 +56,50 @@ PRELUDE="cd '$PWD' && source scripts/setup_env.sh && { [ -f scripts/storage_env.
 echo "=== node $(hostname)  job ${SLURM_JOB_ID:-none}  config $CONFIG  start $(date -u) ==="
 nvidia-smi --query-gpu=name,memory.total --format=csv,noheader || echo "!! no GPUs visible"
 
+# Per-job stage logs: with concurrent grid cells, a shared $HOME/vea_*.log gets clobbered,
+# hiding the real error. Key each log by job id.
+JID="${SLURM_JOB_ID:-$$}"
+
 # ---- STAGE 1: merge adapters -> full models -------------------------------------------
-MLOG="$HOME/vea_merge.log"
+MLOG="$HOME/vea_merge_${JID}.log"
 echo ">>> MERGE  START $(date -u)  -> $MLOG"
 srun bash -c "$PRELUDE && python -m vea.eval.merge '$CONFIG' $ONLYK_ARG $STEP_ARG" > "$MLOG" 2>&1   # inherit job GPUs/CPUs (works at 2 or 4 GPUs)
 MRC=$?
 echo ">>> MERGE  EXIT $MRC  $(date -u)"
-if [ $MRC -ne 0 ]; then
-  echo "!! merge failed (rc=$MRC) — see $MLOG. Not all adapters merged; eval would be incomplete."
-  echo "   (fix the failing rung, then resubmit — merge is idempotent and skips finished rungs.)"
+# Gate on THIS cell's merge, not a cross-run `ls merged/*` count (which under concurrency sees
+# other cells' models and would wrongly let a failed cell proceed). A step-pinned cell merges
+# into merged/k<ONLY_K>_s<STEP>; require it to exist.
+MYMERGED=""
+if [ -n "${ONLY_K:-}" ]; then
+  MYMERGED=$(ls -d runs/*/merged/k${ONLY_K}${STEP:+_s${STEP}}/ 2>/dev/null | head -1)
+else
+  MYMERGED=$(ls -d runs/*/merged/*/ 2>/dev/null | head -1)
 fi
-# Abort before eval if NOTHING merged — eval can't load a bare adapter dir, so running it
-# would just burn a node. (If SOME merged, continue and eval what's present.)
-NMERGED=$(ls -d runs/*/merged/*/ 2>/dev/null | wc -l | tr -d ' ')
-if [ "${NMERGED:-0}" -eq 0 ]; then
+if [ $MRC -ne 0 ] || [ -z "$MYMERGED" ]; then
   echo "=== PIPELINE DONE $(date -u)  (merge=$MRC eval=skipped judge=skipped) ==="
-  echo "!! no merged models produced — aborting before eval. See $MLOG for the merge error."
+  echo "!! this cell's merge did not produce a model (rc=$MRC, dir='${MYMERGED:-none}') — aborting. See $MLOG."
   exit 1
 fi
-echo ">>> $NMERGED merged model(s) present — proceeding to eval"
+echo ">>> merged model present ($MYMERGED) — proceeding to eval"
 
 # ---- STAGE 2: generate rollouts (32B merged models at TP=4) ---------------------------
-ELOG="$HOME/vea_eval.log"
+ELOG="$HOME/vea_eval_${JID}.log"
 echo ">>> EVAL   START $(date -u)  -> $ELOG"
 srun bash -c "$PRELUDE && python scripts/run.py run '$CONFIG' --stages eval $ONLYK_ARG" > "$ELOG" 2>&1   # inherit job GPUs/CPUs
 ERC=$?
 echo ">>> EVAL   EXIT $ERC  $(date -u)"
 
+# Reclaim this cell's stepped merged model once its rollouts are banked — a step sweep would
+# otherwise leave ~60GB per (rung,step) cell (18 × ~60GB). Only when eval succeeded and the
+# dir is step-pinned (never touch the plain per-rung merged/ models other runs may rely on).
+if [ $ERC -eq 0 ] && [ -n "${ONLY_K:-}" ] && [ -n "${STEP:-}" ]; then
+  for d in runs/*/merged/k${ONLY_K}_s${STEP}; do
+    [ -d "$d" ] && rm -rf "$d" && echo ">>> cleaned stepped merged model $d (rollouts banked)"
+  done
+fi
+
 # ---- STAGE 3: judge for VEA (120B auditor at TP=4) ------------------------------------
-JLOG="$HOME/vea_judge.log"
+JLOG="$HOME/vea_judge_${JID}.log"
 # Pre-check the judge model is in the offline HF cache; if not, bank rollouts and stop
 # cleanly with instructions (don't burn a vLLM startup just to fail).
 JUDGE_MODEL="$(python -c "import sys;from vea import config as c;cfg=c.load('$CONFIG');print(cfg.judge.judges[0].model if cfg.judge else '')" 2>/dev/null)"
