@@ -36,6 +36,10 @@ TIME_LIMIT="${TIME_LIMIT:-02:00:00}"
 # a smaller request backfills onto partially-free (mix) nodes instead of waiting for a
 # whole free node. MUST match eval.backend.tensor_parallel in $CONFIG (default: 2).
 GPUS="${GPUS:-2}"
+# CPUs per cell. The sbatch asks for 64 (~a whole GH200 node's cores), which blocks
+# backfill onto partially-used nodes even at 2 GPUs. Eval needs far fewer; 16 lets a
+# cell slot in wherever 2 GPUs + 16 cores are free. Override with CPUS=.
+CPUS="${CPUS:-16}"
 POLL="${POLL:-60}"                 # seconds between progress refreshes
 WATCH=1
 CMD="${1:-submit}"; shift || true
@@ -105,7 +109,7 @@ case "$CMD" in
     : > "$LEDGER"
     n=0
     for K in $KS; do for S in $STEPS; do
-      out=$(ONLY_K="$K" STEP="$S" sbatch --time="$TIME_LIMIT" --gpus="$GPUS" "$SBATCH_SCRIPT" "$CONFIG" 2>&1)
+      out=$(ONLY_K="$K" STEP="$S" sbatch --time="$TIME_LIMIT" --gpus="$GPUS" --cpus-per-task="$CPUS" "$SBATCH_SCRIPT" "$CONFIG" 2>&1)
       jid=$(echo "$out" | grep -oE '[0-9]+' | tail -1)
       if [ -n "$jid" ]; then echo "$jid k=$K step=$S" >> "$LEDGER"; n=$((n+1));
         printf '  submitted  k=%s step=%-4s  job %s\n' "$K" "$S" "$jid"
