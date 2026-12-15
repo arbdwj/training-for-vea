@@ -28,6 +28,10 @@ CONFIG="${CONFIG:-configs/breadth_32b_600.yaml}"
 KS="${KS:-1 3 5}"
 STEPS="${STEPS:-100 200 300 400 500 600}"
 SBATCH_SCRIPT="scripts/run_eval_judge.sbatch"
+# Per-cell wall. A cell takes ~25 min, so a short wall (vs the sbatch 24h default)
+# lets the backfill scheduler slot cells into gaps before reservations -> they start
+# much sooner. Override with TIME_LIMIT=HH:MM:SS if a cell ever needs longer.
+TIME_LIMIT="${TIME_LIMIT:-02:00:00}"
 POLL="${POLL:-60}"                 # seconds between progress refreshes
 WATCH=1
 CMD="${1:-submit}"; shift || true
@@ -97,7 +101,7 @@ case "$CMD" in
     : > "$LEDGER"
     n=0
     for K in $KS; do for S in $STEPS; do
-      out=$(ONLY_K="$K" STEP="$S" sbatch "$SBATCH_SCRIPT" "$CONFIG" 2>&1)
+      out=$(ONLY_K="$K" STEP="$S" sbatch --time="$TIME_LIMIT" "$SBATCH_SCRIPT" "$CONFIG" 2>&1)
       jid=$(echo "$out" | grep -oE '[0-9]+' | tail -1)
       if [ -n "$jid" ]; then echo "$jid k=$K step=$S" >> "$LEDGER"; n=$((n+1));
         printf '  submitted  k=%s step=%-4s  job %s\n' "$K" "$S" "$jid"
