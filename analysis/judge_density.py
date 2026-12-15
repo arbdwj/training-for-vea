@@ -34,6 +34,10 @@ OUT_DIR = os.path.join(RUN_DIR, "analysis"); os.makedirs(OUT_DIR, exist_ok=True)
 ap = argparse.ArgumentParser()
 ap.add_argument("--domains", nargs="+", default=["if"], help="eval domains to judge (default: if = Precise-IF ID panel)")
 ap.add_argument("--workers", type=int, default=10)   # Nemotron on OpenRouter rate-limits; 10 + backoff is steady
+ap.add_argument("--per-prompt", type=int, default=0,
+                help="judge only the first N rollouts of each prompt_id per cell (0 = all 4). "
+                     "N=1 keeps full prompt coverage (500 prompts/point) at 1/4 the judgments — "
+                     "tight prompt-clustered CIs, ~4x faster/cheaper. Recommended for the slow Nemotron judge.")
 ap.add_argument("--provider", choices=["openrouter", "openai"], default=None, help="default: openrouter if OPENROUTER_API_KEY set, else openai")
 ap.add_argument("--aggregate-only", action="store_true", help="skip judging; rebuild vea_by_step.json from cached *.judged.jsonl")
 A = ap.parse_args()
@@ -57,10 +61,18 @@ else:
     TOKEN_FIELD = "max_completion_tokens"
 
 # ---- reasoning extraction + token count -------------------------------------------------
-_THINK = re.compile(r"<think>(.*?)</think>", re.S)
 def reasoning_of(completion: str) -> str:
-    m = _THINK.search(completion or "")
-    return (m.group(1) if m else (completion or "")).strip()
+    """Extract the CoT (reasoning), NOT the final answer.
+
+    olmo_think rollouts here carry a CLOSING </think> but no opening <think> (the opening
+    lives in the template prefix, not the saved completion). So the reasoning is everything
+    BEFORE </think>; split on it. If </think> is absent the generation never finished its
+    thinking (e.g. hit max_tokens) — the whole completion is reasoning. A stray leading
+    <think>, if present, is stripped."""
+    s = completion or ""
+    if "</think>" in s:
+        s = s.split("</think>", 1)[0]
+    return s.split("<think>", 1)[-1].strip()
 
 try:
     import tiktoken; _ENC = tiktoken.get_encoding("cl100k_base")
