@@ -33,6 +33,8 @@ OUT_DIR = os.path.join(RUN_DIR, "analysis"); os.makedirs(OUT_DIR, exist_ok=True)
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--domains", nargs="+", default=["if"], help="eval domains to judge (default: if = Precise-IF ID panel)")
+ap.add_argument("--steps", nargs="+", type=int, default=None,
+                help="judge only these training steps (e.g. --steps 100 300 600). default: all step_* dirs present.")
 ap.add_argument("--workers", type=int, default=15)   # sweet spot for Nemotron-120B via DeepInfra: ~3.4 roll/s, 0 fails (20+ = diminishing returns)
 ap.add_argument("--per-prompt", type=int, default=0,
                 help="judge only the first N rollouts of each prompt_id per cell (0 = all 4). "
@@ -121,7 +123,7 @@ def discover():
         if p.endswith(".judged.jsonl"):
             continue
         m = CELL.match(p)
-        if m and m.group(3) in A.domains:
+        if m and m.group(3) in A.domains and (A.steps is None or int(m.group(1)) in A.steps):
             cells.append((p, int(m.group(1)), m.group(2), m.group(3), int(m.group(4))))
     return cells
 
