@@ -17,9 +17,11 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from tqdm import tqdm
 
 SD = os.path.dirname(os.path.abspath(__file__))
+_REAL_ARGV = sys.argv[:]                          # keep THIS script's real args
 sys.argv = ["judge_density", "--domains", "if"]   # satisfy judge_density's module-level argparse on import
 sys.path.insert(0, SD)
 import judge_density as JD   # reuse call / judge_one / reasoning_of / ntok / MODEL / PROVIDER / KEY
+sys.argv = _REAL_ARGV                             # restore so OUR argparse (below) parses correctly
 
 RUN_DIR = os.path.join(os.path.dirname(SD), "runs", "baseline_32b_preRL")
 ROLL = os.path.join(RUN_DIR, "rollouts")

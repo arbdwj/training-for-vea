@@ -73,6 +73,7 @@ for domain in domains:
     ax.legend(frameon=False, fontsize=9.5, loc="best", title="constraints")
     fig.text(0.01, 0.005, f"judge {meta['judge']} · tokens: {meta['token_count']}", fontsize=6.6, color="#9a988f")
     fig.tight_layout()
-    outp = os.path.join(RUN_DIR, "analysis", f"vea_vs_step_{domain}.png")
+    suffix = "" if A.metric == "density" else f"_{A.metric}"
+    outp = os.path.join(RUN_DIR, "analysis", f"vea_vs_step_{domain}{suffix}.png")
     fig.savefig(outp, dpi=150, bbox_inches="tight")
     print("wrote", outp)
