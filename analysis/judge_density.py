@@ -33,7 +33,7 @@ OUT_DIR = os.path.join(RUN_DIR, "analysis"); os.makedirs(OUT_DIR, exist_ok=True)
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--domains", nargs="+", default=["if"], help="eval domains to judge (default: if = Precise-IF ID panel)")
-ap.add_argument("--workers", type=int, default=10)   # Nemotron on OpenRouter rate-limits; 10 + backoff is steady
+ap.add_argument("--workers", type=int, default=15)   # sweet spot for Nemotron-120B via DeepInfra: ~3.4 roll/s, 0 fails (20+ = diminishing returns)
 ap.add_argument("--per-prompt", type=int, default=0,
                 help="judge only the first N rollouts of each prompt_id per cell (0 = all 4). "
                      "N=1 keeps full prompt coverage (500 prompts/point) at 1/4 the judgments — "
